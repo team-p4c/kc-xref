@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          # Python 3.9 is the python3 of the macOS command line tools. setup-python
+          # has no 3.9 for ubuntu-latest (26.04), so that job runs on 24.04.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: macos-latest
+            python-version: "3.9"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile check
+        run: python -m compileall -q kcxref scripts tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: Installed package runs and ships the IDA script
+        run: |
+          python -m pip install .
+          cd "$RUNNER_TEMP"
+          kcxref --version
+          for command in changed diff run plan apply index report; do kcxref $command --help > /dev/null; done
+          python -c "import kcxref.idat as idat; assert idat.APPLY_SCRIPT.is_file(), idat.APPLY_SCRIPT"

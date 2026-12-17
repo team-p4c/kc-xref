@@ -1,0 +1,11 @@
+{
+  "tables": [
+    {
+      "name": "IOSurfaceRootUserClient::sMethodDescs",
+      "start": "0xfffffe00088ec930",
+      "count": 63,
+      "stride": "0x28",
+      "pointer_offset": "0x0"
+    }
+  ]
+}

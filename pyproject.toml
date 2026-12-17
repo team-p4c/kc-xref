@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kc-xref"
+dynamic = ["version"]
+description = "Patch-diff macOS and iOS kexts straight from arm64e Kernel Collections, with every pointer decoded and named in IDA."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Team PAC" }]
+keywords = ["ida", "diaphora", "macos", "kernel-collection", "kext", "chained-fixups", "patch-diffing", "reverse-engineering"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Disassemblers",
+]
+dependencies = []
+
+[project.scripts]
+kcxref = "kcxref.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kcxref*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "kcxref.__version__" }
