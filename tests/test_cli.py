@@ -225,22 +225,27 @@ class DiaphoraReportTests(unittest.TestCase):
                         "-o", output, "--json", data, *extra)
         return output.read_text(), json.loads(data.read_text()), result.stdout
 
-    def test_default_lists_only_basic_block_changes(self):
+    def test_default_compares_the_text_of_every_pair(self):
         page, data, _ = self.report()
         self.assertIn("<h2>grows</h2>", page)
         self.assertIn("BB 3-&gt;5", page)
         self.assertIn("if (n &gt; 4) return 0;", page)
-        self.assertNotIn("<h2>same_bb</h2>", page)
+        self.assertIn("<h2>same_bb</h2>", page)  # same basic-block count, new call
         self.assertNotIn("_OUTLINED_FUNCTION_1", page)
-        self.assertEqual([item["name"] for item in data["changed"]], ["grows"])
+        self.assertEqual([item["name"] for item in data["changed"]], ["grows", "same_bb"])
         self.assertEqual((data["added"], data["removed"]), (["only_new"], ["only_old"]))
 
+    def test_bb_only_lists_only_basic_block_changes(self):
+        page, data, _ = self.report("--bb-only")
+        self.assertNotIn("<h2>same_bb</h2>", page)
+        self.assertEqual([item["name"] for item in data["changed"]], ["grows"])
+
     def test_address_only_changes_are_hidden(self):
-        _, data, stdout = self.report("--all-structural")
+        _, data, stdout = self.report("--bb-only", "--all-structural")
         self.assertEqual(sorted(item["name"] for item in data["changed"]), ["grows", "same_bb"])
         self.assertEqual(data["masked_out"], 1)
         self.assertIn("1 address-only hidden", stdout)
-        _, data, _ = self.report("--all-structural", "--raw", "--include-outlined")
+        _, data, _ = self.report("--bb-only", "--all-structural", "--raw", "--include-outlined")
         self.assertEqual(sorted(item["name"] for item in data["changed"]),
                          ["_OUTLINED_FUNCTION_1", "grows", "moved", "same_bb"])
 
@@ -254,7 +259,7 @@ class DiaphoraReportTests(unittest.TestCase):
 
 class EntryPointTests(unittest.TestCase):
     def test_every_command_has_help(self):
-        for command in ("changed", "diff", "run", "plan", "apply", "index", "report"):
+        for command in ("changed", "diff", "run", "plan", "plandiff", "apply", "index", "report"):
             self.assertIn("usage: kcxref", kcxref(command, "--help").stdout)
 
     def test_diff_needs_diaphora(self):

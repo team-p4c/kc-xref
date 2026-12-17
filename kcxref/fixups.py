@@ -13,7 +13,10 @@ import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
+from .core import RangeSet
 from .macho import MachO, MachOError
+
+_U64 = struct.Struct("<Q")
 
 MASK64 = (1 << 64) - 1
 
@@ -78,15 +81,24 @@ def _bits(value: int, low: int, width: int) -> int:
 
 
 def decode(raw: int, pointer_format: int, slot: int, image_base: int,
-           level_bases: tuple[int, ...] = ()) -> tuple[Fixup, int]:
-    """Decode one chained pointer. Returns the fixup and the next-link count."""
+           level_bases: tuple[int | None, ...] = ()) -> tuple[Fixup, int]:
+    """Decode one chained pointer. Returns the fixup and the next-link count.
+
+    A Kernel Collection pointer adds its target to the base of its cache level:
+    0 for the boot KC, 1 for the pageable KC, 3 for the auxiliary KC. Without
+    ``level_bases``, level 0 is ``image_base``. A pointer whose level has no
+    known base gets the target None.
+    """
     fmt = pointer_format
     if fmt == DYLD_CHAINED_PTR_64_KERNEL_CACHE:
         target = _bits(raw, 0, 30)
         level = _bits(raw, 30, 2)
         auth = bool(raw >> 63)
-        base = level_bases[level] if level < len(level_bases) else image_base
-        fixup = Fixup(slot, raw, (base + target) & MASK64, fmt, auth,
+        if level_bases:
+            base = level_bases[level] if level < len(level_bases) else None
+        else:
+            base = image_base if level == 0 else None
+        fixup = Fixup(slot, raw, None if base is None else (base + target) & MASK64, fmt, auth,
                       PAC_KEYS[_bits(raw, 49, 2)] if auth else None,
                       _bits(raw, 32, 16) if auth else 0,
                       bool(_bits(raw, 48, 1)) if auth else False,
@@ -139,21 +151,37 @@ class ChainStart:
 def chain_starts(image: MachO) -> list[ChainStart]:
     if image.chained_fixups is None:
         return []
+    try:
+        return _chain_starts(image)
+    except struct.error as error:
+        raise MachOError(f"malformed chained fixups: {error}") from None
+
+
+def _chain_starts(image: MachO) -> list[ChainStart]:
     dataoff, datasize = image.chained_fixups
     data = image.data
-    if dataoff + 28 > len(data):
-        raise MachOError("chained fixups header is outside the file")
+    limit = min(len(data), dataoff + datasize)
+
+    def check(start: int, size: int, what: str) -> None:
+        if start < dataoff or start + size > limit:
+            raise MachOError(f"chained fixups: {what} at {start:#x} runs past the fixup data")
+
+    check(dataoff, 28, "header")
     _, starts_offset, *_ = struct.unpack_from("<7I", data, dataoff)
     starts = dataoff + starts_offset
+    check(starts, 4, "segment count")
     (seg_count,) = struct.unpack_from("<I", data, starts)
+    check(starts, 4 + seg_count * 4, f"table of {seg_count} segments")
     offsets = struct.unpack_from(f"<{seg_count}I", data, starts + 4)
     result = []
     for info_offset in offsets:
         if not info_offset:
             continue
         at = starts + info_offset
+        check(at, 22, "segment info")
         _, page_size, pointer_format, segment_offset, _, page_count = struct.unpack_from(
             "<IHHQIH", data, at)
+        check(at, 22 + page_count * 2, f"{page_count} page starts")
         pages = struct.unpack_from(f"<{page_count}H", data, at + 22)
         result.append(ChainStart(image.base + segment_offset, page_size, pointer_format, pages))
     return result
@@ -189,6 +217,48 @@ def walk(image: MachO, *, ranges: Iterable[tuple[int, int]] | None = None,
                 if not next_count:
                     break
                 slot += next_count * stride
+
+
+def next_count(raw: int, pointer_format: int) -> int:
+    """Distance to the next pointer of a chain, in strides."""
+    if pointer_format in (DYLD_CHAINED_PTR_64_KERNEL_CACHE, DYLD_CHAINED_PTR_64,
+                          DYLD_CHAINED_PTR_64_OFFSET):
+        return _bits(raw, 51, 12)
+    return _bits(raw, 51, 11)
+
+
+def raw_slots(image: MachO, ranges: RangeSet | None = None) -> Iterator[tuple[int, int, int]]:
+    """Yield (slot, raw value, pointer format) for every chained pointer, without decoding it.
+
+    With ``ranges``, walk only the pages that overlap them; slots outside them may still be yielded.
+    """
+    data = image.data
+    size = len(data)
+    for start in chain_starts(image):
+        stride = STRIDE.get(start.pointer_format)
+        if stride is None:
+            raise MachOError(f"unsupported chained pointer format {start.pointer_format}")
+        segment = image.segment_for(start.segment_address)
+        if segment is None:
+            continue
+        # File offset of an address in this segment, and where the segment's file bytes end.
+        delta = segment.fileoff - segment.vmaddr
+        limit = min(size, segment.fileoff + segment.filesize) - 8
+        fmt = start.pointer_format
+        for index, page_start in enumerate(start.page_starts):
+            if page_start == DYLD_CHAINED_PTR_START_NONE:
+                continue
+            page = start.segment_address + index * start.page_size
+            if ranges is not None and not ranges.overlaps(page, page + start.page_size):
+                continue
+            slot = page + page_start
+            while slot + delta <= limit:
+                (raw,) = _U64.unpack_from(data, slot + delta)
+                yield slot, raw, fmt
+                step = next_count(raw, fmt)
+                if not step:
+                    break
+                slot += step * stride
 
 
 def _overlaps(ranges: list[tuple[int, int]], start: int, end: int) -> bool:

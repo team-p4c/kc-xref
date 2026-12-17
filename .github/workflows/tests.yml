@@ -37,5 +37,5 @@ jobs:
           python -m pip install .
           cd "$RUNNER_TEMP"
           kcxref --version
-          for command in changed diff run plan apply index report; do kcxref $command --help > /dev/null; done
+          for command in changed diff run plan plandiff apply index report; do kcxref $command --help > /dev/null; done
           python -c "import kcxref.idat as idat; assert idat.APPLY_SCRIPT.is_file(), idat.APPLY_SCRIPT"

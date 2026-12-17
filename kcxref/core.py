@@ -61,6 +61,11 @@ class RangeSet:
         index = bisect.bisect_right(self.starts, address) - 1
         return index >= 0 and address < self.ends[index]
 
+    def overlaps(self, start: int, end: int) -> bool:
+        """True when [start, end) shares an address with a range."""
+        index = bisect.bisect_right(self.ends, start)
+        return index < len(self.starts) and self.starts[index] < end
+
     def __iter__(self):
         return iter(zip(self.starts, self.ends))
 

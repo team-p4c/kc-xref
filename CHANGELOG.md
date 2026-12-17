@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+- The report compares the pseudocode of every paired function, so fixes that
+  keep the basic-block count show up. `--bb-only` keeps the old filter.
+- The report masks iOS kernel addresses and renumbers Hex-Rays locals on each
+  side. It leaves `_OUTLINED_FUNCTION_*` out of the added and removed lists.
+- `run` and `diff` keep a manifest per kext and rebuild only the steps whose
+  inputs changed. IDA and Diaphora write to `.partial` files that are renamed
+  only after a check, so an interrupted run is never reused.
+- A failing kext no longer stops `diff`. `index.html` and `summary.json` show
+  each kext as ok, failed, or skipped, and errors end with the IDA log.
+- `-j N` runs IDA jobs in parallel, and `--json` prints progress as JSON lines.
+- `changed` also compares data with pointers masked and reports
+  `data-changed`. The index lists kexts added in the newer KC.
+- New `plandiff` command compares vtable and dispatch-table slots without IDA.
+- `plan` refuses pointers into another cache level instead of decoding them
+  wrongly, and `--boot-kc` resolves them for an auxiliary KC.
+- An index with several builds no longer mixes names. kc-xref picks the build
+  that matches the KC, or the one given with `--build`, `--old-build`, or
+  `--new-build`.
+- Truncated or malformed Mach-O files give a clear error instead of a
+  traceback.
+- With `ipsw` on `PATH`, `run`, `diff`, and `plan` decompress IM4P
+  kernelcaches by themselves.
+- The package declares its license as an SPDX expression and links to the
+  repository. The README documents `pipx install`.
+
 ## 0.2.0
 
 kc-xref now works from the Kernel Collection itself.

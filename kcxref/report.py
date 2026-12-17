@@ -3,8 +3,9 @@
 Functions are paired by mangled name, using only names that occur once in each
 database. Before comparing pseudocode, the report masks what changes in every
 build without a code change: IDA's address-derived names (sub_, loc_, off_,
-qword_, ...) and kernel addresses. A function whose masked pseudocode is the
-same in both builds is not listed, so the list is what the patch touched.
+qword_, ...), kernel addresses, and the numbering of Hex-Rays locals. A
+function whose masked pseudocode is the same in both builds is not listed, so
+the list is what the patch touched.
 """
 
 from __future__ import annotations
@@ -23,7 +24,16 @@ REQUIRED_COLUMNS = {"name", "mangled_function", "nodes", "edges", "instructions"
 AUTO_NAME = re.compile(
     r"\b(?:sub|loc|locret|off|unk|byte|word|dword|qword|xmmword|stru|asc|flt|dbl|algn|j|nullsub|"
     r"jpt|def|funcs|__kcxref)_[0-9A-Fa-f]{4,16}(?:_[0-9]+)?\b")
-KERNEL_ADDRESS = re.compile(r"\b0x[Ff]{5}[Ee][0-9A-Fa-f]{10}(?![0-9A-Fa-f])")
+# A 64-bit kernel address: 0xFFFFFE... on macOS, 0xFFFFFFF0... on iOS. Values from
+# KERNEL_HIGH up are small negative numbers and masks, such as 0xFFFFFFFFFFFFFFF0.
+KERNEL_ADDRESS = re.compile(r"\b0x[Ff]{4}[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+KERNEL_LOW = 0xFFFF800000000000
+KERNEL_HIGH = 0xFFFFFFFFF0000000
+# Hex-Rays numbers locals (v1), arguments (a1), and labels (LABEL_1). One new local
+# renumbers the rest, so each side gets its own numbers in order of first use.
+LOCAL = re.compile(r"\b(?:([va])(\d+)|LABEL_(\d+))\b")
+DECLARATION = re.compile(r"^\s+(?!return\b|delete\b|throw\b|goto\b)[A-Za-z_][\w \t*&:<>,]*?[\s*&]"
+                         r"v\d+(?:\[[^\]\n]*\])*;\s*(?://.*)?$")
 COMMENT_ADDRESS = re.compile(r"//\s*[0-9A-Fa-f]{8,16}\b.*$", re.MULTILINE)
 # Hex-Rays notes where each local lives ("// x21", "// [xsp+28h] [xbp-48h] BYREF").
 # Register allocation moves between builds without a source change.
@@ -93,14 +103,16 @@ show(start >= 0 ? start : 0);
 """
 
 
+class ReportError(RuntimeError):
+    pass
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("old", help="Diaphora export of the older build")
     parser.add_argument("new", help="Diaphora export of the newer build")
     parser.add_argument("-o", "--output", required=True, help="HTML report to write")
     parser.add_argument("--json", metavar="PATH", help="also write the changed functions as JSON")
-    parser.add_argument("--all-structural", action="store_true",
-                        help="also list functions whose edges or instructions changed "
-                             "with the same basic-block count")
+    add_selection_arguments(parser)
     parser.add_argument("--include-outlined", action="store_true",
                         help="keep _OUTLINED_FUNCTION_* functions")
     parser.add_argument("--raw", action="store_true",
@@ -108,11 +120,46 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--context", type=int, default=3, help="diff context lines (default 3)")
 
 
-def normalize(text: str) -> str:
+def add_selection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--bb-only", action="store_true",
+                        help="compare only functions whose basic-block count changed (the 0.2 behaviour)")
+    parser.add_argument("--all-structural", action="store_true",
+                        help="with --bb-only, also compare functions whose edges or instructions changed")
+
+
+def _mask_address(match: re.Match) -> str:
+    value = int(match.group(0), 16)
+    return "0xADDR" if KERNEL_LOW <= value < KERNEL_HIGH else match.group(0)
+
+
+def renumber_locals(text: str) -> str:
+    """Number Hex-Rays locals, arguments and labels in order of first use.
+
+    Declarations at the top of the body list every local in Hex-Rays order, so
+    they count only for locals that the body never uses.
+    """
+    lines = text.splitlines()
+    ordered = [line for line in lines if not DECLARATION.match(line)]
+    ordered += [line for line in lines if DECLARATION.match(line)]
+    mapping: dict[str, str] = {}
+    counters: dict[str, int] = {}
+    for line in ordered:
+        for match in LOCAL.finditer(line):
+            name = match.group(0)
+            if name not in mapping:
+                kind = match.group(1) or "LABEL_"
+                counters[kind] = counters.get(kind, 0) + 1
+                mapping[name] = f"{kind}#{counters[kind]}"
+    return LOCAL.sub(lambda match: mapping[match.group(0)], text)
+
+
+def normalize(text: str, *, pseudocode: bool = True) -> str:
     text = LOCATION_COMMENT.sub(";", text)
     text = COMMENT_ADDRESS.sub("", text)
     text = AUTO_NAME.sub(lambda m: m.group(0).split("_", 1)[0] + "_X", text)
-    text = KERNEL_ADDRESS.sub("0xADDR", text)
+    text = KERNEL_ADDRESS.sub(_mask_address, text)
+    if pseudocode:  # in assembly, v0 is a register
+        text = renumber_locals(text)
     return "\n".join(line.rstrip() for line in text.splitlines())
 
 
@@ -132,8 +179,8 @@ def check_schema(database: sqlite3.Connection, alias: str, path: str) -> None:
     columns = {row[1] for row in database.execute(f"PRAGMA {alias}.table_info(functions)")}
     missing = REQUIRED_COLUMNS - columns
     if missing:
-        raise SystemExit(f"kcxref report: {path} is not a Diaphora export "
-                         f"(functions table lacks {', '.join(sorted(missing))})")
+        raise ReportError(f"{path} is not a Diaphora export "
+                          f"(functions table lacks {', '.join(sorted(missing))})")
 
 
 UNIQUE = """
@@ -143,64 +190,84 @@ UNIQUE = """
 """
 
 
-def collect(old: str, new: str, *, all_structural: bool = False, include_outlined: bool = False,
-            raw: bool = False, context: int = 3) -> dict:
+OUTLINED = "_OUTLINED_FUNCTION_"
+
+
+def collect(old: str, new: str, *, bb_only: bool = False, all_structural: bool = False,
+            include_outlined: bool = False, raw: bool = False, context: int = 3) -> dict:
+    """Pair the functions of two exports and diff the text of every pair.
+
+    With ``bb_only``, compare only pairs whose basic-block count changed (or, with
+    ``all_structural`` too, whose edges or instruction count changed).
+    """
     for path in (old, new):
         if not Path(path).is_file():
-            raise SystemExit(f"kcxref report: {path}: no such file")
+            raise ReportError(f"{path}: no such file")
     # Not mode=ro: Diaphora leaves its exports in WAL mode, and a read-only connection
     # cannot replay a WAL file that the exporting process left behind. Only SELECTs run here.
     database = sqlite3.connect(str(Path(old).resolve()))
-    database.row_factory = sqlite3.Row
-    database.execute("ATTACH DATABASE ? AS new", (str(Path(new).resolve()),))
-    check_schema(database, "main", old)
-    check_schema(database, "new", new)
-    condition = "o.nodes != n.nodes"
-    if all_structural:
-        condition = "(o.nodes != n.nodes OR o.edges != n.edges OR o.instructions != n.instructions)"
-    paired = database.execute(f"""
-      WITH ou AS ({UNIQUE.format(db='main')}), nu AS ({UNIQUE.format(db='new')})
-      SELECT o.name, o.nodes old_bb, n.nodes new_bb, o.edges old_edges, n.edges new_edges,
-             o.instructions old_ins, n.instructions new_ins, o.size old_size, n.size new_size,
-             o.pseudocode old_pseudo, n.pseudocode new_pseudo, o.assembly old_asm, n.assembly new_asm
-      FROM ou JOIN nu USING(mangled_function)
-      JOIN main.functions o ON o.id=ou.id JOIN new.functions n ON n.id=nu.id
-      WHERE {condition}
-      ORDER BY ABS(n.nodes-o.nodes) DESC, ABS(n.instructions-o.instructions) DESC, o.name
-    """).fetchall()
-    only = {}
-    for label, left, right in (("added", "new", "main"), ("removed", "main", "new")):
-        only[label] = [row[0] for row in database.execute(f"""
-          SELECT f.name FROM {left}.functions f
-          WHERE f.mangled_function IS NOT NULL AND f.mangled_function != ''
-            AND f.name NOT LIKE 'sub\\_%' ESCAPE '\\'
-            AND f.mangled_function NOT IN (SELECT mangled_function FROM {right}.functions
-                                           WHERE mangled_function IS NOT NULL)
-          ORDER BY f.name""")]
-    totals = {
-        "old_functions": database.execute("SELECT COUNT(*) FROM main.functions").fetchone()[0],
-        "new_functions": database.execute("SELECT COUNT(*) FROM new.functions").fetchone()[0],
-    }
-    database.close()
+    try:
+        database.row_factory = sqlite3.Row
+        database.execute("ATTACH DATABASE ? AS new", (str(Path(new).resolve()),))
+        check_schema(database, "main", old)
+        check_schema(database, "new", new)
+        condition = "1"
+        if bb_only:
+            condition = "o.nodes != n.nodes"
+            if all_structural:
+                condition = "(o.nodes != n.nodes OR o.edges != n.edges OR o.instructions != n.instructions)"
+        paired = database.execute(f"""
+          WITH ou AS ({UNIQUE.format(db='main')}), nu AS ({UNIQUE.format(db='new')})
+          SELECT o.name, o.nodes old_bb, n.nodes new_bb, o.edges old_edges, n.edges new_edges,
+                 o.instructions old_ins, n.instructions new_ins, o.size old_size, n.size new_size,
+                 o.pseudocode old_pseudo, n.pseudocode new_pseudo, o.assembly old_asm, n.assembly new_asm
+          FROM ou JOIN nu USING(mangled_function)
+          JOIN main.functions o ON o.id=ou.id JOIN new.functions n ON n.id=nu.id
+          WHERE {condition}
+        """).fetchall()
+        outlined = "" if include_outlined else "AND f.name NOT LIKE '\\_OUTLINED\\_FUNCTION\\_%' ESCAPE '\\'"
+        only = {}
+        for label, left, right in (("added", "new", "main"), ("removed", "main", "new")):
+            only[label] = [row[0] for row in database.execute(f"""
+              SELECT f.name FROM {left}.functions f
+              WHERE f.mangled_function IS NOT NULL AND f.mangled_function != ''
+                AND f.name NOT LIKE 'sub\\_%' ESCAPE '\\' {outlined}
+                AND f.mangled_function NOT IN (SELECT mangled_function FROM {right}.functions
+                                               WHERE mangled_function IS NOT NULL)
+              ORDER BY f.name""")]
+        totals = {
+            "old_functions": database.execute("SELECT COUNT(*) FROM main.functions").fetchone()[0],
+            "new_functions": database.execute("SELECT COUNT(*) FROM new.functions").fetchone()[0],
+        }
+    finally:
+        database.close()
 
     changed = []
     masked_out = 0
     for row in paired:
         name = row["name"] or ""
-        if not include_outlined and name.startswith("_OUTLINED_FUNCTION_"):
+        if not include_outlined and name.startswith(OUTLINED):
             continue
-        old_text = row["old_pseudo"] or row["old_asm"] or ""
-        new_text = row["new_pseudo"] or row["new_asm"] or ""
-        if not raw:
-            old_text, new_text = normalize(old_text), normalize(new_text)
-            if old_text == new_text and row["old_bb"] == row["new_bb"]:
+        # Pseudocode when both sides have it; otherwise assembly on both sides.
+        pseudocode = bool(row["old_pseudo"] and row["new_pseudo"])
+        old_raw = (row["old_pseudo"] if pseudocode else row["old_asm"]) or ""
+        new_raw = (row["new_pseudo"] if pseudocode else row["new_asm"]) or ""
+        same_shape = row["old_bb"] == row["new_bb"]
+        if raw:
+            old_text, new_text = old_raw, new_raw
+        else:
+            old_text = normalize(old_raw, pseudocode=pseudocode)
+            new_text = normalize(new_raw, pseudocode=pseudocode)
+        if old_text == new_text and same_shape:
+            if old_raw != new_raw:
                 masked_out += 1
-                continue
+            continue
         patch = list(difflib.unified_diff(old_text.splitlines(), new_text.splitlines(),
                                           fromfile="old", tofile="new", lineterm="",
                                           n=context))
         changed.append({
             "name": name,
+            "compared": "pseudocode" if pseudocode else "assembly",
             "bb": [row["old_bb"], row["new_bb"]],
             "edges": [row["old_edges"], row["new_edges"]],
             "instructions": [row["old_ins"], row["new_ins"]],
@@ -209,8 +276,19 @@ def collect(old: str, new: str, *, all_structural: bool = False, include_outline
             "removed_lines": sum(1 for line in patch if line.startswith("-") and not line.startswith("---")),
             "diff": patch,
         })
+    changed.sort(key=_order)
     return {"changed": changed, "added": only["added"], "removed": only["removed"],
             "masked_out": masked_out, **totals}
+
+
+def _delta(pair: list) -> int:
+    return abs((pair[1] or 0) - (pair[0] or 0))
+
+
+def _order(item: dict) -> tuple:
+    """Largest basic-block change first, then the largest text diff."""
+    return (-_delta(item["bb"]), -(item["added_lines"] + item["removed_lines"]),
+            -_delta(item["instructions"]), item["name"])
 
 
 def render(result: dict, old: str, new: str) -> str:
@@ -270,7 +348,7 @@ def render(result: dict, old: str, new: str) -> str:
 
 
 def run(args: argparse.Namespace) -> int:
-    result = collect(args.old, args.new, all_structural=args.all_structural,
+    result = collect(args.old, args.new, bb_only=args.bb_only, all_structural=args.all_structural,
                      include_outlined=args.include_outlined, raw=args.raw, context=args.context)
     Path(args.output).write_text(render(result, args.old, args.new), encoding="utf-8")
     if args.json:

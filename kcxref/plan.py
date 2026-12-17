@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
+import struct
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import fixups, symbols
+from . import fixups, kernelcache, symbols
 from .core import (
     Interval,
     RangeSet,
@@ -39,37 +41,48 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-o", "--output", required=True, help="apply plan to write (JSON)")
     parser.add_argument("--index", action="append", default=[], metavar="SQLITE",
                         help="symbol index from 'kcxref index' (repeatable)")
-    parser.add_argument("--build", help="use only index entries of this build")
+    parser.add_argument("--build", help="use only index entries of this build "
+                                        "(default: the build whose images match the KC)")
+    parser.add_argument("--boot-kc", metavar="KC",
+                        help="boot KC that the pointers of an auxiliary KC reach (cache level 0)")
     parser.add_argument("--tables", action="append", default=[], metavar="JSON",
                         help="dispatch-table config whose slots get a table and selector label "
                              "(repeatable)")
 
 
 class KCSymbols:
-    """Address to (name, fileset entry) for the whole KC, loaded one entry at a time."""
+    """Address to (name, fileset entry) for one KC and the KCs it links against.
 
-    def __init__(self, kc: MachO):
+    Symbols are loaded one entry at a time. ``entries`` holds only the first
+    KC's entries, the ones a kext can be selected from.
+    """
+
+    def __init__(self, kc: MachO, linked: list[MachO] = ()):
         self.entries = dict(kc.entries())
-        self.owner = Interval((segment.vmaddr, segment.end, entry_id)
-                              for entry_id, image in self.entries.items()
+        self.images = list(self.entries.items())
+        for other in linked:
+            self.images.extend(other.entries())
+        self.owner = Interval((segment.vmaddr, segment.end, index)
+                              for index, (_, image) in enumerate(self.images)
                               for segment in image.mapped_segments())
-        self._loaded: dict[str, dict[int, str]] = {}
+        self._loaded: dict[int, dict[int, str]] = {}
 
     def entry_of(self, address: int) -> str | None:
-        return self.owner.get(address)
+        index = self.owner.get(address)
+        return None if index is None else self.images[index][0]
 
     def name(self, address: int) -> str | None:
-        entry_id = self.entry_of(address)
-        if entry_id is None:
+        index = self.owner.get(address)
+        if index is None:
             return None
-        if entry_id not in self._loaded:
+        if index not in self._loaded:
             table: dict[int, str] = {}
-            for symbol in self.entries[entry_id].symbols():
+            for symbol in self.images[index][1].symbols():
                 current = table.get(symbol.address)
                 if current is None or _rank(symbol.name) < _rank(current):
                     table[symbol.address] = symbol.name
-            self._loaded[entry_id] = table
-        return self._loaded[entry_id].get(address)
+            self._loaded[index] = table
+        return self._loaded[index].get(address)
 
 
 def _rank(name: str) -> tuple:
@@ -97,19 +110,70 @@ def load_tables(paths: list[str]) -> list[dict[str, Any]]:
     return [table for path in paths for table in load_json(path).get("tables", [])]
 
 
-def build(kc_path: str, selector: str, index_paths: list[str] = (), build_id: str | None = None,
-          table_paths: list[str] = ()) -> dict[str, Any]:
+def choose_build(database, path: str, build_id: str | None, uuids: set[str]) -> str | None:
+    """The build of ``database`` to read names from, or None for every row.
+
+    An index can hold several builds, and the same address names different
+    things in each. Without ``build_id``, use the only build, or the one whose
+    images have the UUIDs of this KC's entries.
+    """
+    builds = [row[0] for row in database.execute("SELECT DISTINCT build FROM images ORDER BY build")]
+    if build_id:
+        if build_id not in builds:
+            raise PlanError(f"{path} has no build {build_id}; it holds {', '.join(builds) or 'no build'}")
+        return build_id
+    if len(builds) <= 1:
+        return None
+    matching = sorted({row[0] for row in database.execute(
+        "SELECT build, uuid FROM images WHERE uuid IS NOT NULL") if row[1] in uuids})
+    if len(matching) == 1:
+        return matching[0]
+    raise PlanError(f"{path} holds builds {', '.join(builds)}, and the KC's UUIDs do not pick one. "
+                    "Choose one with --build, or --old-build and --new-build for diff.")
+
+
+def open_kc(path: str) -> MachO:
     try:
-        kc = MachO.open(kc_path)
+        kc = MachO.open(path)
     except (OSError, MachOError) as error:
-        raise PlanError(str(error)) from error
+        raise PlanError(f"{path}: {error}") from error
     if not kc.is_fileset or kc.chained_fixups is None:
-        raise PlanError(f"{kc_path} is not an arm64e Kernel Collection "
+        raise PlanError(f"{path} is not an arm64e Kernel Collection "
                         "(no fileset entries or no LC_DYLD_CHAINED_FIXUPS)")
-    kc_symbols = KCSymbols(kc)
+    return kc
+
+
+def kc_identity(kc: MachO) -> str:
+    """The KC's LC_UUID, or a digest of its load commands and entry UUIDs when it has none."""
+    if kc.uuid:
+        return kc.uuid
+    digest = hashlib.sha256(bytes(kc.data[kc.header_offset:kc.header_offset + 32]))
+    (sizeofcmds,) = struct.unpack_from("<I", kc.data, kc.header_offset + 20)
+    digest.update(bytes(kc.data[kc.header_offset + 32:kc.header_offset + 32 + sizeofcmds]))
+    for entry_id, image in kc.entries():
+        digest.update(f"{entry_id}={image.uuid}".encode())
+    return "sha256:" + digest.hexdigest()[:32]
+
+
+def build(kc_path: str, selector: str, index_paths: list[str] = (), build_id: str | None = None,
+          table_paths: list[str] = (), boot_kc: str | None = None) -> dict[str, Any]:
+    kc = open_kc(kc_path)
+    linked = []
+    level_bases: tuple[int | None, ...] = (kc.base,)
+    if boot_kc:
+        boot = open_kc(boot_kc)
+        linked.append(boot)
+        # Level 0 is the boot KC; this KC's own pointers use its level (1 or 3).
+        level_bases = (boot.base, kc.base, kc.base, kc.base)
+    kc_symbols = KCSymbols(kc, linked)
     bundle_id, entry, extracted = select_kext(kc, kc_symbols, selector)
     kext_ranges = RangeSet(entry.ranges())
-    walked = list(fixups.walk(kc, ranges=list(kext_ranges)))
+    walked = list(fixups.walk(kc, ranges=list(kext_ranges), level_bases=level_bases))
+    elsewhere = [f for f in walked if f.target is None and f.bind is None]
+    if elsewhere:
+        levels = ", ".join(str(level) for level in sorted({f.cache_level for f in elsewhere}))
+        raise PlanError(f"{len(elsewhere)} pointer slots of {bundle_id} point into cache level {levels}, "
+                        "another Kernel Collection. Pass the boot KC with --boot-kc to decode them.")
     targets = {f.target for f in walked if f.target is not None}
 
     target_names: dict[int, tuple[str, str]] = {}
@@ -118,15 +182,19 @@ def build(kc_path: str, selector: str, index_paths: list[str] = (), build_id: st
         if name:
             target_names[target] = (name, "kc-symtab")
     own = {symbol.address for symbol in entry.symbols()}
+    uuids = {image.uuid for _, image in kc_symbols.images if image.uuid}
     inner_names: dict[int, tuple[str, str]] = {}
+    index_builds: dict[str, str | None] = {}
     for path in index_paths:
         database = symbols.open_readonly(path)
         try:
+            chosen = choose_build(database, path, build_id, uuids)
+            index_builds[str(path)] = chosen
             missing = [t for t in targets if t not in target_names]
-            for address, row in symbols.lookup_exact(database, missing, build_id).items():
+            for address, row in symbols.lookup_exact(database, missing, chosen).items():
                 target_names[address] = (row["name"], row["image_kind"])
             for start, end in kext_ranges:
-                for row in symbols.symbols_in_range(database, start, end, build_id):
+                for row in symbols.symbols_in_range(database, start, end, chosen):
                     address = parse_address(row["address"])
                     if address not in own:
                         inner_names.setdefault(address, (row["name"], row["image_kind"]))
@@ -200,8 +268,11 @@ def build(kc_path: str, selector: str, index_paths: list[str] = (), build_id: st
         "kext": {"bundle_id": bundle_id, "uuid": entry.uuid,
                  "path": str(Path(selector).resolve()) if extracted is not None else None,
                  "ranges": [[format_address(s), format_address(e)] for s, e in kext_ranges]},
-        "kc": {"path": str(Path(kc_path).resolve()), "uuid": kc.uuid, "base": format_address(kc.base)},
+        "kc": {"path": str(Path(kc_path).resolve()), "uuid": kc.uuid, "identity": kc_identity(kc),
+               "base": format_address(kc.base)},
+        "boot_kc": str(Path(boot_kc).resolve()) if boot_kc else None,
         "build": build_id,
+        "index_builds": index_builds,
         "pointers": pointers,
         "names": names,
         "unresolved": unresolved,
@@ -231,7 +302,8 @@ def summary(plan: dict[str, Any]) -> str:
 
 def run(args: argparse.Namespace) -> int:
     try:
-        plan = build(args.kc, args.kext, args.index, args.build, args.tables)
+        kc = kernelcache.prepare(args.kc, Path(args.output).resolve().parent / ".kc-cache")
+        plan = build(kc, args.kext, args.index, args.build, args.tables, args.boot_kc)
     except (PlanError, FileNotFoundError) as error:
         print(f"kcxref plan: {error}", file=sys.stderr)
         return 1

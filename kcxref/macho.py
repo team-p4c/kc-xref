@@ -37,7 +37,12 @@ N_SECT = 0xE
 
 VM_PROT_EXECUTE = 0x4
 
-
+HEADER_SIZE = 32
+SECTION_SIZE = 80
+NLIST_SIZE = 16
+# Smallest valid size of each load command that kc-xref reads.
+MIN_COMMAND_SIZE = {LC_SEGMENT_64: 72, LC_UUID: 24, LC_SYMTAB: 24, LC_DYLD_CHAINED_FIXUPS: 16,
+                    LC_FILESET_ENTRY: 32}
 
 
 class MachOError(ValueError):
@@ -107,27 +112,42 @@ class MachO:
 
     # ------------------------------------------------------------------ build
     @classmethod
-    def parse(cls, data: bytes | mmap.mmap, offset: int = 0, *, arch: str = "arm64e") -> "MachO":
-        if len(data) < offset + 4:
+    def parse(cls, data: bytes | mmap.mmap, offset: int = 0, *, arch: str = "arm64e",
+              _in_fat: bool = False) -> "MachO":
+        try:
+            return cls._parse(data, offset, arch, _in_fat)
+        except struct.error as error:
+            raise MachOError(f"truncated or malformed Mach-O at {offset:#x}: {error}") from None
+
+    @classmethod
+    def _parse(cls, data: bytes | mmap.mmap, offset: int, arch: str, in_fat: bool) -> "MachO":
+        if offset < 0 or len(data) < offset + 4:
             raise MachOError("file is too small to be a Mach-O")
         (magic,) = struct.unpack_from(">I", data, offset)
         if magic in (FAT_MAGIC, FAT_MAGIC_64):
-            return cls.parse(data, _fat_slice(data, offset, arch), arch=arch)
+            if in_fat:
+                raise MachOError("fat file slice is itself a fat file")
+            return cls.parse(data, _fat_slice(data, offset, arch), arch=arch, _in_fat=True)
         (magic,) = struct.unpack_from("<I", data, offset)
         if magic != MH_MAGIC_64:
-            if b"IM4P" in bytes(data[offset:offset + 32]):
+            if is_im4p(bytes(data[offset:offset + 32])):
                 raise MachOError("this is a compressed IM4P kernelcache; decompress it first "
-                                 "with 'ipsw kernel dec <file>'")
+                                 "with 'ipsw kernel dec <file>', or put ipsw on PATH and 'kcxref "
+                                 "run', 'diff', and 'plan' decompress it")
             raise MachOError(f"not a 64-bit little-endian Mach-O (magic {magic:#x})")
+        if len(data) < offset + HEADER_SIZE:
+            raise MachOError("file ends inside the Mach-O header")
         _, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, offset)
         image = cls(data, offset, filetype, cputype, cpusubtype)
-        cursor = offset + 32
+        cursor = offset + HEADER_SIZE
         end = cursor + sizeofcmds
+        if end > len(data):
+            raise MachOError(f"load commands ({sizeofcmds:#x} bytes) run past the end of the file")
         for _ in range(ncmds):
             if cursor + 8 > end:
                 raise MachOError("load commands run past sizeofcmds")
             cmd, cmdsize = struct.unpack_from("<II", data, cursor)
-            if cmdsize < 8 or cursor + cmdsize > end:
+            if cmdsize < max(8, MIN_COMMAND_SIZE.get(cmd, 8)) or cursor + cmdsize > end:
                 raise MachOError(f"bad load command size {cmdsize} at {cursor:#x}")
             image._load_command(cmd, cursor, cmdsize)
             cursor += cmdsize
@@ -148,6 +168,9 @@ class MachO:
             name = _cstr(data[at + 8:at + 24])
             vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, _ = struct.unpack_from(
                 "<4Q4I", data, at + 24)
+            if 72 + nsects * SECTION_SIZE > size:
+                raise MachOError(f"segment {name} at {at:#x} claims {nsects} sections, "
+                                 f"more than its {size}-byte command holds")
             sections = []
             cursor = at + 72
             for _ in range(nsects):
@@ -169,6 +192,8 @@ class MachO:
             self.chained_fixups = struct.unpack_from("<II", data, at + 8)
         elif cmd == LC_FILESET_ENTRY:
             vmaddr, fileoff, name_offset = struct.unpack_from("<QQI", data, at + 8)
+            if not 32 <= name_offset < size:
+                raise MachOError(f"fileset entry at {at:#x} has its name outside the command")
             entry_id = _cstr(data[at + name_offset:at + size])
             self.fileset_entries.append((entry_id, vmaddr, fileoff))
 
@@ -247,6 +272,9 @@ class MachO:
             return
         symoff, nsyms, stroff, strsize = self.symtab
         data = self.data
+        if symoff + nsyms * NLIST_SIZE > len(data) or stroff + strsize > len(data):
+            raise MachOError(f"symbol table ({nsyms} symbols at {symoff:#x}, strings at {stroff:#x}) "
+                             "runs past the end of the file")
         strings_end = stroff + strsize
         for index in range(nsyms):
             strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", data, symoff + index * 16)
@@ -285,7 +313,10 @@ class MachO:
     # ---------------------------------------------------------------- fileset
     def entries(self) -> Iterator[tuple[str, "MachO"]]:
         for entry_id, _, fileoff in self.fileset_entries:
-            image = MachO.parse(self.data, fileoff)
+            try:
+                image = MachO.parse(self.data, fileoff)
+            except MachOError as error:
+                raise MachOError(f"fileset entry {entry_id}: {error}") from None
             image.entry_id = entry_id
             yield entry_id, image
 
@@ -306,6 +337,8 @@ def _fat_slice(data, offset: int, arch: str) -> int:
     magic, count = struct.unpack_from(">II", data, offset)
     wide = magic == FAT_MAGIC_64
     entry_size = 32 if wide else 20
+    if offset + 8 + count * entry_size > len(data):
+        raise MachOError(f"fat header lists {count} slices, more than the file holds")
     fallback = None
     for index in range(count):
         at = offset + 8 + index * entry_size
@@ -321,6 +354,11 @@ def _fat_slice(data, offset: int, arch: str) -> int:
     if fallback is None:
         raise MachOError("fat file has no arm64 slice")
     return fallback
+
+
+def is_im4p(head: bytes) -> bool:
+    """True for the start of an IM4P container, the compressed form of a kernelcache."""
+    return head[:1] == b"\x30" and b"IM4P" in head[:32]
 
 
 def is_macho(path: str | Path) -> bool:
